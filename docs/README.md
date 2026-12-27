@@ -1,7 +1,9 @@
 # LAA Freesm
 
-A fork of [Freesm Launcher 3.0.0](https://github.com/FreesmTeam/FreesmLauncher/tree/3.0.0) for [LAA Launcher](https://github.com/piloottt1/laa-launcher).
+[Read in English](README.en.md)
 
-This fork lets LAA handle Ely.by sign-in, select a profile by ID and start Minecraft without extra Freesm windows.
+Форк [Freesm Launcher 3.0.0](https://github.com/FreesmTeam/FreesmLauncher/tree/3.0.0) для [LAA Launcher](https://github.com/piloottt1/laa-launcher).
 
-[Download LAA Launcher](https://github.com/piloottt1/laa-launcher/releases/latest) · [Minecraft modpacks](https://github.com/piloottt1/laa-packs) · [Discord](https://discord.gg/wweVSEV5ng) · [Русский](README_ru.md)
+В этом форке добавлены вход через Ely.by из интерфейса LAA, выбор игрового профиля по ID и запуск Minecraft без дополнительных окон Freesm.
+
+[Скачать LAA Launcher](https://github.com/piloottt1/laa-launcher/releases/latest) · [Сборки Minecraft](https://github.com/piloottt1/laa-packs) · [Discord](https://discord.gg/wweVSEV5ng)
