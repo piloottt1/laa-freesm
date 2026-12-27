@@ -43,6 +43,9 @@
  */
 
 #include "Application.h"
+#include <QLocalSocket>
+#include <QLocalServer>
+#include <QUuid>
 #include "BuildConfig.h"
 
 #include "DataMigrationTask.h"
@@ -58,6 +61,10 @@
 #include "ui/ViewLogWindow.h"
 
 #include "ui/dialogs/ProgressDialog.h"
+#include <cstdio>
+#include <QTimer>
+#include "minecraft/auth/AuthFlow.h"
+#include "minecraft/auth/MinecraftAccount.h"
 #include "ui/instanceview/AccessibleInstanceView.h"
 
 #include "ui/pages/BasePageProvider.h"
@@ -102,6 +109,8 @@
 #include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QIcon>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLibraryInfo>
 #include <QList>
 #include <QNetworkAccessManager>
@@ -239,6 +248,13 @@ static const QString g_ansiLogFormat = QStringLiteral(
 #undef ansi_reset_bold
 #undef ansi_reset
 
+static void writeLaaLoginEvent(const QJsonObject& event)
+{
+    const auto line = QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
+    std::fwrite(line.constData(), 1, static_cast<size_t>(line.size()), stdout);
+    std::fflush(stdout);
+}
+
 namespace {
 
 /** This is used so that we can output to the log file in addition to the CLI. */
@@ -365,6 +381,9 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
           { { "l", "launch" }, "Launch the specified instance (by instance ID)", "instance" },
           { { "s", "server" }, "Join the specified server on launch (only valid in combination with --launch)", "address" },
           { { "w", "world" }, "Join the specified world on launch (only valid in combination with --launch)", "world" },
+          { "profile-id", "Select an account by profile ID", "id" },
+          { "laa-login", "Sign in and emit JSON events", "provider" },
+          { "quiet-launch", "Launch without progress or console windows" },
           { { "a", "profile" }, "Use the account specified by its profile name (only valid in combination with --launch)", "profile" },
           { { "o", "offline" }, "Launch offline, with given player name (only valid in combination with --launch)", "offline" },
           { "alive", "Write a small '" + g_liveCheckFile + "' file after the launcher starts" },
@@ -383,11 +402,19 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
     m_serverToJoin = parser.value("server");
     m_worldToJoin = parser.value("world");
     m_profileToUse = parser.value("profile");
+    m_profileIdToUse = parser.value("profile-id");
     if (parser.isSet("offline")) {
         m_launchOffline = true;
         m_offlineName = parser.value("offline");
     }
     m_liveCheck = parser.isSet("alive");
+    m_laaLogin = parser.value("laa-login");
+    if (!m_laaLogin.isEmpty() && m_laaLogin != "ely") {
+        writeLaaLoginEvent({ { "kind", "error" }, { "message", "invalidProvider" } });
+        m_status = Application::Failed;
+        return;
+    }
+    m_quietLaunch = parser.isSet("quiet-launch");
 
     m_instanceIdToShowWindowOf = parser.value("show");
     m_showMainWindow = parser.isSet("show-window");
@@ -402,9 +429,15 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
     }
 
     // error if --launch is missing with --server or --profile
-    if ((!m_serverToJoin.isEmpty() || !m_worldToJoin.isEmpty() || !m_profileToUse.isEmpty() || m_launchOffline) &&
+    if ((!m_serverToJoin.isEmpty() || !m_worldToJoin.isEmpty() || !m_profileToUse.isEmpty() ||
+         !m_profileIdToUse.isEmpty() || m_launchOffline) &&
         m_instanceIdToLaunch.isEmpty()) {
-        std::cerr << "--server, --profile and --offline can only be used in combination with --launch!" << std::endl;
+        std::cerr << "--server, --profile, --profile-id and --offline can only be used in combination with --launch!" << std::endl;
+        m_status = Application::Failed;
+        return;
+    }
+    if (!m_profileToUse.isEmpty() && !m_profileIdToUse.isEmpty()) {
+        std::cerr << "--profile and --profile-id cannot be used together!" << std::endl;
         m_status = Application::Failed;
         return;
     }
@@ -501,6 +534,33 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
         m_peerInstance = new LocalPeer(this, appID);
         connect(m_peerInstance, &LocalPeer::messageReceived, this, &Application::messageReceived);
         if (m_peerInstance->isClient()) {
+            if (!m_laaLogin.isEmpty()) {
+                // The window that owns accounts.json must also commit the new account.
+                QLocalServer relay;
+                relay.setSocketOptions(QLocalServer::UserAccessOption);
+                const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                ApplicationMessage request;
+                request.command = "laa-login";
+                request.args["id"] = id;
+                if (relay.listen("laa-" + id) && m_peerInstance->sendMessage(request.serialize(), 2000)
+                    && (relay.hasPendingConnections() || relay.waitForNewConnection(6000))) {
+                    auto* socket = relay.nextPendingConnection();
+                    while (socket && (socket->canReadLine() || socket->waitForReadyRead(900000))) {
+                        while (socket->canReadLine()) {
+                            const auto event = QJsonDocument::fromJson(socket->readLine()).object();
+                            writeLaaLoginEvent(event);
+                            const auto kind = event.value("kind").toString();
+                            if (kind == "success" || kind == "error") {
+                                m_status = Application::Succeeded;
+                                return;
+                            }
+                        }
+                    }
+                }
+                writeLaaLoginEvent({ { "kind", "error" }, { "message", "loginRelayFailed" } });
+                m_status = Application::Failed;
+                return;
+            }
             bool sentMessage = false;
             int timeout = 2000;
 
@@ -530,9 +590,15 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
                 if (!m_profileToUse.isEmpty()) {
                     launch.args["profile"] = m_profileToUse;
                 }
+                if (!m_profileIdToUse.isEmpty()) {
+                    launch.args["profile_id"] = m_profileIdToUse;
+                }
                 if (m_launchOffline) {
                     launch.args["offline_enabled"] = "true";
                     launch.args["offline_name"] = m_offlineName;
+                }
+                if (m_quietLaunch) {
+                    launch.args["quiet_launch"] = "true";
                 }
                 sentMessage = m_peerInstance->sendMessage(launch.serialize(), timeout);
             }
@@ -629,7 +695,7 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
         qInfo() << "<> Log initialized.";
     }
 
-    {
+    if (dirParam.isEmpty()) {
         struct Migration {
             QString oldData;
             QString name;
@@ -824,6 +890,7 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
         m_settings->registerSetting("UserAskedAboutAutomaticJavaDownload", false);
 
         // Elyby settings
+        m_settings->registerSetting("ElyClientIDOverride", BuildConfig.ELYBY_CLIENT_ID);
         m_settings->registerSetting("UseElySkins", 2);
 
         // Injectors
@@ -1308,7 +1375,7 @@ Application::Application(int& argc, char** argv) : QApplication(argc, argv)
     }
 
     // the setup wizard applies the selected theme itself before it is shown
-    if (!createSetupWizard()) {
+    if (!m_laaLogin.isEmpty() || m_quietLaunch || m_showMainWindow || !createSetupWizard()) {
         m_themeManager->applyCurrentlySelectedTheme(true);
     }
     performMainStartupAction();
@@ -1440,9 +1507,62 @@ bool Application::event(QEvent* event)
     return QApplication::event(event);
 }
 
+static void runLaaLogin(Application* app, QLocalSocket* stream)
+{
+    QObject* context = stream ? static_cast<QObject*>(stream) : app;
+    auto sendEvent = [app, stream](const QJsonObject& event) {
+        const auto kind = event.value("kind").toString();
+        const bool done = kind == "success" || kind == "error";
+        if (stream) {
+            stream->write(QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n');
+            if (done)
+                stream->disconnectFromServer();
+        } else {
+            writeLaaLoginEvent(event);
+            if (done)
+                QTimer::singleShot(0, app, &QCoreApplication::quit);
+        }
+    };
+    if (app->getElybyClientID().isEmpty()) {
+        sendEvent({ { "kind", "error" }, { "message", "missingClientId" } });
+        return;
+    }
+    auto account = MinecraftAccount::createBlankElyby();
+    auto task = account->login(true);
+    QObject::connect(task.get(), &AuthFlow::authorizeWithBrowserWithExtra, context,
+            [sendEvent](const QString& url, const QString& code, int expiresIn) {
+                sendEvent({ { "kind", "code" }, { "url", url }, { "code", code }, { "expires", expiresIn } });
+            });
+    QObject::connect(task.get(), &Task::status, context, [sendEvent](const QString& message) {
+        sendEvent({ { "kind", "status" }, { "message", message } });
+    });
+    QObject::connect(task.get(), &Task::failed, context, [sendEvent, account, app](const QString& message) {
+        sendEvent({ { "kind", "error" }, { "message", message } });
+    });
+    QObject::connect(task.get(), &Task::aborted, context, [sendEvent] {
+        sendEvent({ { "kind", "error" }, { "message", "loginCancelled" } });
+    });
+    QObject::connect(task.get(), &Task::succeeded, context, [sendEvent, account, app] {
+        app->accounts()->addAccount(account);
+        app->accounts()->setDefaultAccount(account);
+        sendEvent({ { "kind", "success" }, { "name", account->profileName() },
+                             { "id", account->profileId() } });
+    });
+    QMetaObject::invokeMethod(task.get(), &Task::start, Qt::QueuedConnection);
+    if (stream)
+        QObject::connect(stream, &QLocalSocket::disconnected, task.get(), [ptr = task.get()] {
+            if (ptr->isRunning())
+                ptr->abort();
+        }, Qt::QueuedConnection);
+}
+
 void Application::performMainStartupAction()
 {
     m_status = Application::Initialized;
+    if (!m_laaLogin.isEmpty()) {
+        runLaaLogin(this, nullptr);
+        return;
+    }
     if (!m_instanceIdToLaunch.isEmpty()) {
         auto* inst = instances()->getInstanceById(m_instanceIdToLaunch);
         if (inst) {
@@ -1465,9 +1585,18 @@ void Application::performMainStartupAction()
                     return;
                 }
                 qDebug() << "   Launching with account" << m_profileToUse;
+            } else if (!m_profileIdToUse.isEmpty()) {
+                const auto index = accounts()->findAccountById(AccountIdentifier(m_profileIdToUse, QString())).index;
+                if (index < 0) {
+                    qWarning() << "Profile ID" << m_profileIdToUse << "does not resolve to any account.";
+                    return;
+                }
+                accountToUse = accounts()->at(index);
+                qDebug() << "   Launching with account ID" << m_profileIdToUse;
             }
 
-            launch(inst, m_launchOffline ? LaunchMode::Offline : LaunchMode::Normal, targetToJoin, accountToUse, m_offlineName);
+            launch(inst, m_launchOffline ? LaunchMode::Offline : LaunchMode::Normal, targetToJoin, accountToUse, m_offlineName,
+                   m_quietLaunch);
 
             if (!m_showMainWindow) {
                 return;
@@ -1549,6 +1678,17 @@ void Application::messageReceived(const QByteArray& message)
         }
     }
 
+    if (command == "laa-login") {
+        const auto id = received.args["id"];
+        if (QUuid(id).isNull() || QUuid(id).toString(QUuid::WithoutBraces) != id)
+            return;
+        auto* stream = new QLocalSocket(this);
+        connect(stream, &QLocalSocket::disconnected, stream, &QObject::deleteLater);
+        connect(stream, &QLocalSocket::connected, stream, [this, stream] { runLaaLogin(this, stream); });
+        connect(stream, &QLocalSocket::errorOccurred, stream, &QObject::deleteLater);
+        stream->connectToServer("laa-" + id);
+        return;
+    }
     if (command == "activate") {
         showMainWindow();
     } else if (command == "import") {
@@ -1566,6 +1706,8 @@ void Application::messageReceived(const QByteArray& message)
         QString server = received.args["server"];
         QString world = received.args["world"];
         QString profile = received.args["profile"];
+        QString profileId = received.args["profile_id"];
+        bool quietLaunch = received.args["quiet_launch"] == "true";
         bool offline = received.args["offline_enabled"] == "true";
         QString offlineName = received.args["offline_name"];
 
@@ -1588,6 +1730,10 @@ void Application::messageReceived(const QByteArray& message)
             serverObject = std::make_shared<MinecraftTarget>(MinecraftTarget::parse(world, true));
         }
         MinecraftAccountPtr accountObject;
+        if (!profile.isEmpty() && !profileId.isEmpty()) {
+            qWarning() << "Launch command specified both profile name and profile ID.";
+            return;
+        }
         if (!profile.isEmpty()) {
             accountObject = accounts()->getAccountByProfileName(profile);
             if (!accountObject) {
@@ -1595,9 +1741,16 @@ void Application::messageReceived(const QByteArray& message)
                            << "does not resolve to any account.";
                 return;
             }
+        } else if (!profileId.isEmpty()) {
+            const auto index = accounts()->findAccountById(AccountIdentifier(profileId, QString())).index;
+            if (index < 0) {
+                qWarning() << "Launch command requires the specified profile ID to be valid." << profileId;
+                return;
+            }
+            accountObject = accounts()->at(index);
         }
 
-        launch(instance, offline ? LaunchMode::Offline : LaunchMode::Normal, serverObject, accountObject, offlineName);
+        launch(instance, offline ? LaunchMode::Offline : LaunchMode::Normal, serverObject, accountObject, offlineName, quietLaunch);
     } else {
         qWarning() << "Received invalid message" << message;
     }
@@ -1644,7 +1797,8 @@ bool Application::launch(MinecraftInstance* instance,
                          LaunchMode mode,
                          MinecraftTarget::Ptr targetToJoin,
                          MinecraftAccountPtr accountToUse,
-                         const QString& offlineName)
+                         const QString& offlineName,
+                         bool quietLaunch)
 {
     if (m_updateRunning) {
         qDebug() << "Cannot launch instances while an update is running. Please try again when updates are completed.";
@@ -1662,6 +1816,7 @@ bool Application::launch(MinecraftInstance* instance,
         controller->setTargetToJoin(std::move(targetToJoin));
         controller->setAccountToUse(std::move(accountToUse));
         controller->setOfflineName(offlineName);
+        controller->setQuietLaunch(quietLaunch);
         if (instance->window() != nullptr) {
             controller->setParentWidget(instance->window());
         } else if (m_mainWindow != nullptr) {
@@ -2010,7 +2165,7 @@ QString Application::getMSAClientID()
 
 QString Application::getElybyClientID()
 {
-    return BuildConfig.ELYBY_CLIENT_ID;
+    return m_settings->get("ElyClientIDOverride").toString();
 }
 
 QString Application::getFlameAPIKey()
